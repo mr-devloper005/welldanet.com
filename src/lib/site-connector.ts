@@ -54,33 +54,82 @@ const getPublicUrl = (path: string) => {
   return `${API_BASE.replace(/\/$/, "")}/api/v1/public/${SITE_CODE}${path}`;
 };
 
-async function fetchPublicJson<T>(path: string, options?: { fresh?: boolean }): Promise<T | null> {
+const STALE_FALLBACK_SECONDS = (() => {
+  const parsed = Number(process.env.NEXT_PUBLIC_STALE_FALLBACK_SECONDS ?? 86400);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 86400;
+})();
+
+// Outage resilience: keep the last good payload per URL so a transient master-API
+// failure (5xx / timeout / network) does not turn every backlink into a hard 404.
+// A definitive 404/410 evicts the entry, so deleted posts still 404 correctly.
+const memoryFallback = new Map<string, { data: unknown; savedAt: number }>();
+
+const saveMemoryFallback = (key: string, data: unknown) => {
+  memoryFallback.set(key, { data, savedAt: Date.now() });
+};
+
+const readMemoryFallback = <T,>(key: string): T | null => {
+  const cached = memoryFallback.get(key);
+  if (!cached) return null;
+  if ((Date.now() - cached.savedAt) / 1000 > STALE_FALLBACK_SECONDS) return null;
+  return cached.data as T;
+};
+
+async function fetchPublicJsonEx<T>(
+  path: string,
+  options?: { fresh?: boolean; revalidate?: number; timeoutMs?: number }
+): Promise<{ data: T | null; status: number | null }> {
   const target = getPublicUrl(path);
-  if (!target) return null;
+  if (!target) return { data: null, status: null };
+
+  const revalidateSeconds =
+    typeof options?.revalidate === "number" && Number.isFinite(options.revalidate) && options.revalidate > 0
+      ? options.revalidate
+      : FEED_REVALIDATE_SECONDS;
 
   try {
+    const signal =
+      typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(options?.timeoutMs || REQUEST_TIMEOUT_MS)
+        : undefined;
     const response = await fetch(target, {
       method: "GET",
-      signal: AbortSignal.timeout(4000),
       headers: { "Content-Type": "application/json" },
-      ...(options?.fresh ? { cache: "no-store" } : { next: { revalidate: FEED_REVALIDATE_SECONDS } }),
+      signal,
+      ...(options?.fresh ? { cache: "no-store" } : { next: { revalidate: revalidateSeconds } }),
     });
 
     if (!response.ok) {
+      // Deleted upstream: never serve stale, drop any held copy.
+      if (response.status === 404 || response.status === 410) {
+        memoryFallback.delete(target);
+        return { data: null, status: response.status };
+      }
+      // Transient failure: serve the last known-good payload instead of 404ing.
       if (process.env.NODE_ENV !== "production") {
         console.warn(`Public connector request failed (${response.status}) for ${target}`);
       }
-      return null;
+      return { data: readMemoryFallback<T>(target), status: response.status };
     }
 
     const json = (await response.json()) as { success: boolean; data?: T };
-    return json.data || null;
+    const data = json.data || null;
+    if (data) saveMemoryFallback(target, data);
+    return { data, status: response.status };
   } catch (error) {
     if (process.env.NODE_ENV !== "production") {
       console.warn("Public connector request failed", error);
     }
-    return null;
+    // Network error / timeout: transient, serve the last known-good payload.
+    return { data: readMemoryFallback<T>(target), status: null };
   }
+}
+
+async function fetchPublicJson<T>(
+  path: string,
+  options?: { fresh?: boolean; revalidate?: number }
+): Promise<T | null> {
+  return (await fetchPublicJsonEx<T>(path, options)).data;
 }
 
 export async function fetchSiteBootstrap(options?: { fresh?: boolean }): Promise<SiteBootstrap | null> {
